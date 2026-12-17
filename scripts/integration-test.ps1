@@ -46,8 +46,11 @@ try {
     catch { if ($_.Exception.Response.StatusCode.value__ -eq 400) { $badAmount = $true } else { throw } }
     if (-not $badAmount) { throw 'La API no rechazó un monto cero.' }
 
-    $lines = Get-Content $log
-    if ($lines.Count -ne 1 -or $lines[0] -notmatch '\|OK\|') { throw 'El log no contiene exactamente una fila OK para el pago.' }
+    $lines = @(Get-Content -Path $log)
+    $fields = if ($lines.Count -gt 0) { $lines[0].TrimStart([char]0xFEFF).Split('|') } else { @() }
+    if ($lines.Count -ne 1 -or $fields.Count -ne 8 -or $fields[5] -ne 'OK') {
+        throw "El log debe tener una fila en estado OK; filas=$($lines.Count), estado=$($fields[5])."
+    }
     Write-Host 'Integración API aprobada: health, auth, validación, modo simulado e idempotencia.'
 }
 finally {
