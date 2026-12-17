@@ -1,102 +1,80 @@
-# API local para créditos MDB
+# API local de crédito para vending con Qibixx
 
-Proyecto .NET 8 para compilar desde Visual Studio y desplegar manualmente en IIS.
+API .NET 8 para recibir una notificación de pago ya validada y abrir una sesión Cashless con el adaptador Qibixx MDB-USB. El componente Qibixx y su ejemplo independiente están en [send_credit_qibixx](https://github.com/atorment-oliver/send_credit_qibixx).
 
-## Código fuente
+## Flujo
 
-- API y endpoint: [Program.cs](Program.cs)
-- Solución para Visual Studio: [ApiLocalCommand.sln](ApiLocalCommand.sln)
-- Proyecto .NET: [ApiLocalCommand.csproj](ApiLocalCommand.csproj)
-- Componente nativo MDB: [native/ComandosMDB](native/ComandosMDB)
-- Configuración: [appsettings.json](appsettings.json)
+1. `POST /api/credits` valida autenticación, monto e identificador idempotente.
+2. Registra la transacción como `PENDIENTE` antes de tocar el dispositivo.
+3. En modo real, la instancia única del servicio mantiene COM abierto, inicializa el Cashless y llama una vez a `StartCreditSessionAsync(monto)`.
+4. El controlador Qibixx responde automáticamente a la selección de producto dentro del saldo pagado. No se llama a `ComandosMDB`, no se manda la trama Wafer y no se repite el envío en un bucle.
+5. La API registra `OK` o `ERROR`. Una clave ya registrada no vuelve a enviar crédito; si quedó `PENDIENTE`, se debe comprobar la vending antes de tomar otra acción.
 
-## Funcionamiento
+El `OK` significa que Qibixx confirmó el inicio de la sesión, no que el producto haya sido dispensado. No reintentes una transacción con un identificador nuevo si la máquina ya muestra el crédito.
 
-1. Recibe banca, usuario y monto en `POST /api/credits`.
-2. Valida usuario y contraseña HTTP Basic configurados en `appsettings.json` o mediante variables de entorno.
-3. Calcula la cantidad de créditos según `Mdb:CreditUnitAmount`. Con el valor predeterminado de 1, Bs 10 equivale a 10 créditos.
-4. Con `Mdb:SimulationMode: true`, usa el método de prueba, que no carga ni llama la DLL.
-5. Con `Mdb:SimulationMode: false`, invoca `SendCreditRepeatsMDB` de `ComandosMDB.dll`. La DLL envía una trama por crédito y espera el intervalo configurado entre tramas.
-6. Usa `Idempotency-Key` como `transactionId` (o genera uno si el cliente no lo manda), crea una sola fila `PENDIENTE` antes de ejecutar y actualiza esa misma fila a `OK` o `ERROR` al finalizar.
+## Configuración
 
-El lector envía el encabezado `Idempotency-Key` calculado a partir de la notificación y lo mantiene igual ante una retransmisión. El API usa esa clave como ID: si llega otra solicitud con el mismo ID, devuelve el estado ya guardado y **no vuelve a ejecutar MDB**. Si se interrumpe el proceso durante el envío, queda una sola fila `PENDIENTE`; una solicitud repetida con ese ID no la ejecuta otra vez.
-
-El archivo contiene una sola línea por ID. La API agrega la línea en estado `PENDIENTE` y luego reemplaza atómicamente esa misma fila con `OK` o `ERROR`; no agrega una segunda línea por el resultado.
-
-Formato de la única fila por transacción:
-
-```text
-transactionId|fechaSolicitud|banca|usuario|monto|estado|fechaEstado|detalle
-```
-
-Ejemplo:
-
-```text
-9f3a2c...|2026-10-24 15:06:40.848 -04:00|ALTOKE|JOHN O|1|OK|2026-10-24 15:06:41.210 -04:00|Modo=MDB; comandos=1; intervaloMs=400
-```
-
-La trama cargada desde el código compartido es `08 52 00 5A` (4 bytes por crédito). El intervalo configurado es **400 ms (0,4 segundos)**. Por ejemplo, un request por Bs 10 genera 10 envíos de esa trama, separados por 400 ms.
-
-La respuesta `status: "OK"` y HTTP 200 indican que la ejecución (simulada o MDB) terminó y se registró el estado final. `status: "ERROR"` indica que se registró el error de ejecución (HTTP 502). Si no se pudo actualizar el log tras terminar el comando, responde HTTP 409 con `status: "PENDIENTE"`; revisa esa transacción antes de reintentar. Las retransmisiones con el mismo `Idempotency-Key` nunca vuelven a ejecutar el comando. El componente MDB no confirma en la API que la máquina haya aceptado físicamente cada crédito.
-
-## Request
-
-JSON para `POST /api/credits`:
+`appsettings.json` tiene la configuración del API y del Qibixx; ya no existe el nodo `Mdb`:
 
 ```json
 {
-  "bank": "ALTOQUE",
-  "user": "JOHN",
-  "amount": 10
+  "LocalApi": {
+    "ListenUrl": "http://127.0.0.1:5098",
+    "Username": "<usuario existente>",
+    "Password": "<contraseña existente>",
+    "MaxCreditAmount": 500,
+    "CreditLogPath": "C:\\Vending\\vending1.log"
+  },
+  "Qibixx": {
+    "PortName": "COM3",
+    "Address": "0x10",
+    "SimulationMode": true
+  }
 }
 ```
 
-También se acepta `application` en lugar de `bank` para compatibilidad con el notificador Android. El lector manda `Idempotency-Key` como encabezado; cualquier cliente debe reutilizar la misma clave al retransmitir una solicitud. La autenticación es HTTP Basic usando las credenciales configuradas en la API.
+- `Qibixx:PortName`: puerto asignado al adaptador Qibixx en el Administrador de dispositivos.
+- `Qibixx:Address`: Cashless address confirmada para esta máquina (`0x10` o `0x60`). No elijas dirección al azar ni la compartas con otro periférico Cashless.
+- `Qibixx:SimulationMode`: `true` prueba la API sin hardware; `false` abre el Qibixx, aplica configuración BOB y espera el estado `ENABLED` al iniciar.
+- `LocalApi:Username` y `LocalApi:Password`: autenticación HTTP Basic.
+- `LocalApi:ListenUrl`: dirección de escucha. `LocalApi:CreditLogPath`: log persistente. `LocalApi:MaxCreditAmount`: límite por llamada.
 
-## Configuración del puerto y la trama
+La instancia Qibixx se conecta al iniciar el API y mantiene el COM abierto. Cierra Qibixx Tool/Serial Tool y cualquier otro programa que haya abierto ese puerto. Para pruebas, conserva `SimulationMode: true`. Para operar, confirma previamente dirección, moneda, cableado y disponibilidad del canal Cashless en la vending; configura `false` solo entonces.
 
-El puerto COM y la trama se configuran en `appsettings.json`, dentro de `Mdb`. No se envían dentro del request HTTP. La API lee esos valores al iniciar:
+## Request
+
+`POST /api/credits`, con HTTP Basic y `Idempotency-Key` estable por transacción:
 
 ```json
-"Mdb": {
-  "DllPath": "ComandosMDB.dll",
-  "PortName": "COM3",
-  "CreditCommandHex": "08 52 00 5A",
-  "SimulationMode": true,
-  "CreditUnitAmount": 1,
-  "RepeatIntervalMilliseconds": 400,
-  "MaxCreditRepeats": 50
+{
+  "bank": "ALTOKE",
+  "user": "JOHN",
+  "amount": 1.00,
+  "transactionId": "pago-2026-0001"
 }
 ```
 
-- `Mdb:PortName`: puerto serial del adaptador MDB. El valor inicial `COM3` corresponde al código compartido; si Windows asigna otro puerto, reemplázalo aquí, por ejemplo `COM4`.
-- `Mdb:CreditCommandHex`: trama hexadecimal de un crédito. Cada envío usa exactamente estos bytes.
-- `Mdb:SimulationMode`: `true` ejecuta el método de prueba sin cargar la DLL; `false` activa ComandosMDB.
-- `Mdb:CreditUnitAmount`: monto representado por cada trama; predeterminado `1`.
-- `Mdb:RepeatIntervalMilliseconds`: espera entre envíos; predeterminada `400` ms.
-- `Mdb:MaxCreditRepeats`: máximo de créditos permitidos en una llamada.
+También se acepta `application` en lugar de `bank` por compatibilidad con el lector Android. El monto se envía una sola vez como valor decimal: `1.00` inicia una sesión por Bs 1. No es un contador de tramas.
 
-Puedes cambiar `PortName` y `CreditCommandHex` y volver a iniciar la API; no necesitas recompilar. En IIS, reinicia el sitio o recicla el Application Pool para que cargue la configuración nueva.
+Respuesta exitosa:
 
-## Resto de la configuración
+```json
+{
+  "transactionId": "pago-2026-0001",
+  "status": "OK",
+  "simulated": false,
+  "duplicate": false,
+  "amount": 1.0,
+  "sessionStarted": true
+}
+```
 
-- `LocalApi:Username` y `LocalApi:Password`: credenciales Basic Auth. Configura una contraseña propia; el marcador `CHANGE_ME` no se acepta en producción.
-- `LocalApi:ListenUrl`: dirección local para el perfil Kestrel.
-- `LocalApi:CreditLogPath`: ruta del archivo de log; predeterminada `C:\\Vending\\credits.log`.
-- `LocalApi:MaxCreditAmount`: monto máximo permitido por request.
-- `Mdb:DllPath`: ruta a `ComandosMDB.dll`, normalmente junto a la API publicada.
+Formato del log: `transactionId|fechaSolicitud|banca|usuario|monto|estado|fechaEstado|detalle`.
 
-Para IIS, configura las credenciales mediante variables de entorno `LocalApi__Username` y `LocalApi__Password`. Da a la identidad del Application Pool permiso de escritura en la carpeta del log y acceso al puerto COM.
+## Visual Studio y pruebas
 
-## Compilar y publicar desde Visual Studio
+Abre `ApiLocalCommand.sln` en Visual Studio 2022 con SDK .NET 8. Selecciona `Release` y `x64`, restaura paquetes y compila. El proyecto ya no requiere herramientas C++, la solución nativa `ComandosMDB` ni sus DLL.
 
-Requisitos: Visual Studio 2022 con las cargas de trabajo **ASP.NET y desarrollo web** y **Desarrollo para el escritorio con C++**, además del SDK .NET 8 y Windows SDK.
+La prueba automatizada de integración del workflow inicia la API en modo simulado y verifica `/health`, autenticación, validación de monto, envío simulado y deduplicación por `Idempotency-Key`. No sustituye la prueba física supervisada con la vending y el Qibixx.
 
-1. Clona el repositorio y abre `ApiLocalCommand.sln`.
-2. Selecciona `Release` y `x64`.
-3. Ejecuta **Build > Build Solution** para compilar la API y ComandosMDB.
-4. Publica el proyecto `ApiLocalCommand` a una carpeta para Windows x64. Para alojarlo en IIS, usa despliegue dependiente del framework e instala el **ASP.NET Core Hosting Bundle de .NET 8**.
-5. En IIS, usa un Application Pool **No Managed Code** y confirma que `ComandosMDB.dll` esté junto a los archivos publicados.
-6. Para probar solo el API, deja `SimulationMode` en `true`. Para enviar créditos reales, verifica primero puerto, DLL y trama, luego cambia a `false`.
-
-El perfil IIS Express usa `https://localhost:44390`; el perfil Kestrel de desarrollo usa `http://127.0.0.1:5098`. El workflow de GitHub Actions compila la solución en Windows x64.
+El adaptador debe estar conectado como cashless slave al puerto `Peripheral` del Qibixx y el USB al PC. Usa la revisión de jumpers y el manual del Qibixx correspondiente a tu placa. No conectes simultáneamente otro maestro MDB ni envíes comandos desde dos programas al mismo COM.

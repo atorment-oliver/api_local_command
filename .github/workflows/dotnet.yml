@@ -1,4 +1,4 @@
-name: Build Visual Studio solution
+name: Build and integration test
 
 on:
   push:
@@ -11,20 +11,17 @@ permissions:
   contents: read
 
 jobs:
-  build:
+  build-and-test:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: microsoft/setup-msbuild@v2
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 8.0.x
-      - name: Restore .NET project
-        run: dotnet restore ApiLocalCommand.csproj
-      - name: Build API and MDB solution (x64)
-        run: msbuild ApiLocalCommand.sln /m /p:Configuration=Release /p:Platform=x64
-      - name: Verify native DLL is copied beside the API
+      - name: Restore
+        run: dotnet restore ApiLocalCommand.sln
+      - name: Build
+        run: dotnet build ApiLocalCommand.sln --configuration Release --no-restore
+      - name: API integration test (simulated Qibixx)
         shell: pwsh
-        run: |
-          $dll = "bin/Release/net8.0/ComandosMDB.dll"
-          if (!(Test-Path $dll)) { throw "ComandosMDB.dll was not copied to the API output: $dll" }
+        run: ./scripts/integration-test.ps1
