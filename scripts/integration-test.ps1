@@ -10,7 +10,7 @@ $env:Qibixx__SimulationMode = 'true'
 $api = $null
 
 try {
-    $api = Start-Process -FilePath 'dotnet' -ArgumentList @('run', '--no-build', '--project', 'ApiLocalCommand.csproj') `
+    $api = Start-Process -FilePath 'dotnet' -ArgumentList @('run', '--configuration', 'Release', '--no-build', '--project', 'ApiLocalCommand.csproj') `
         -WorkingDirectory $root -PassThru -NoNewWindow `
         -RedirectStandardOutput (Join-Path $env:TEMP 'api-local-command-test.out') `
         -RedirectStandardError (Join-Path $env:TEMP 'api-local-command-test.err')
@@ -41,7 +41,8 @@ try {
 
     $badAmount = $false
     $invalidBody = @{ bank = 'ALTOKE'; user = 'INTEGRATION'; amount = 0; transactionId = 'integration-credit-invalid' } | ConvertTo-Json
-    try { Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$port/api/credits" -Headers $headers -ContentType 'application/json' -Body $invalidBody | Out-Null }
+    $invalidHeaders = @{ Authorization = "Basic $credential"; 'Idempotency-Key' = 'integration-credit-invalid' }
+    try { Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$port/api/credits" -Headers $invalidHeaders -ContentType 'application/json' -Body $invalidBody | Out-Null }
     catch { if ($_.Exception.Response.StatusCode.value__ -eq 400) { $badAmount = $true } else { throw } }
     if (-not $badAmount) { throw 'La API no rechazó un monto cero.' }
 
