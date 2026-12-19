@@ -33,6 +33,7 @@ public sealed class QibixxMdbCashlessDevice : IAsyncDisposable
     private bool _cashlessEnabled;
     private bool _sessionActive;
     private bool _stateUncertain;
+    private volatile bool _connectionFaulted;
 
     public event Action<string>? MessageReceived;
     public event Action<string>? Diagnostic;
@@ -40,6 +41,7 @@ public sealed class QibixxMdbCashlessDevice : IAsyncDisposable
     public event Action<string>? VendFinished;
 
     public string PortName => _port.PortName;
+    public bool IsConnected => _port.IsOpen && !_connectionFaulted;
 
     public bool IsCashlessEnabled
     {
@@ -66,6 +68,7 @@ public sealed class QibixxMdbCashlessDevice : IAsyncDisposable
             throw new InvalidOperationException("El puerto ya está abierto.");
 
         _port.Open();
+        _connectionFaulted = false;
         _readerCts = new CancellationTokenSource();
         _readerTask = Task.Run(() => ReadLoop(_readerCts.Token), CancellationToken.None);
 
@@ -390,8 +393,9 @@ public sealed class QibixxMdbCashlessDevice : IAsyncDisposable
             }
             catch (Exception ex)
             {
+                _connectionFaulted = true;
                 Diagnostic?.Invoke($"Error leyendo {_port.PortName}: {ex.Message}");
-                Thread.Sleep(100);
+                break;
             }
         }
     }
