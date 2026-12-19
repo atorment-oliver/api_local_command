@@ -16,7 +16,11 @@ builder.Services.AddSingleton<CreditSender>();
 var app = builder.Build();
 
 app.MapGet("/", () => Results.Ok(new { status = "running", health = "/health", endpoint = "/api/credits" }));
-app.MapGet("/health", () => Results.Ok(new { status = "running" }));
+app.MapGet("/health", (QibixxCreditGateway gateway, ApiSettings config) => Results.Ok(new
+{
+    status = "running",
+    qibixx = config.SimulationMode ? "simulated" : gateway.IsReady ? "connected" : "waiting"
+}));
 app.MapPost("/api/credits", async (
     HttpContext http,
     [FromBody] CreditRequest request,
@@ -40,6 +44,9 @@ app.MapPost("/api/credits", async (
     if (request.Amount <= 0 || request.Amount > config.MaxCreditAmount ||
         decimal.Round(request.Amount, 2, MidpointRounding.AwayFromZero) != request.Amount)
         return Results.BadRequest(new { error = $"amount debe ser mayor que cero, tener como máximo dos decimales y no superar {config.MaxCreditAmount}." });
+
+    if (!config.SimulationMode && !sender.IsQibixxReady)
+        return Results.Json(new { status = "UNAVAILABLE", error = "Qibixx aún no está conectado o cashless no está habilitado. El servicio reintentará automáticamente." }, statusCode: 503);
 
     var headerKey = http.Request.Headers["Idempotency-Key"].ToString().Trim();
     var bodyKey = (request.TransactionId ?? "").Trim();
@@ -143,6 +150,14 @@ sealed class QibixxCreditGateway : IHostedService, IAsyncDisposable
     private readonly ILogger<QibixxCreditGateway> _logger;
     private QibixxMdbCashlessDevice? _device;
     private AutomaticCreditController? _controller;
+    private readonly object _connectionLock = new();
+    private CancellationTokenSource? _connectionCts;
+    private Task? _connectionTask;
+
+    public bool IsReady
+    {
+        get { lock (_connectionLock) return _controller is not null; }
+    }
 
     public QibixxCreditGateway(ApiSettings settings, ILogger<QibixxCreditGateway> logger)
     {
@@ -158,39 +173,107 @@ sealed class QibixxCreditGateway : IHostedService, IAsyncDisposable
             return;
         }
 
-        _device = new QibixxMdbCashlessDevice(_settings.QibixxPortName);
-        _device.MessageReceived += line => _logger.LogInformation("QIBIXX > {Message}", line);
-        _device.Diagnostic += message => _logger.LogWarning("Qibixx: {Message}", message);
-        await _device.ConnectAsync(cancellationToken);
-        await _device.InitializeCashlessAsync(new CashlessConfiguration(Address: _settings.QibixxAddress), cancellationToken);
-        _controller = new AutomaticCreditController(_device);
-        _controller.Diagnostic += message => _logger.LogInformation("Qibixx sesión: {Message}", message);
-        _logger.LogInformation("Qibixx conectado en {Port}; cashless habilitado en {Address}.", _settings.QibixxPortName, _settings.QibixxAddress);
+        // Arrancar la API sin esperar el hardware. La conexión y configuración
+        // cashless se hacen en segundo plano y se reintentan automáticamente.
+        _connectionCts = new CancellationTokenSource();
+        _connectionTask = ConnectionLoopAsync(_connectionCts.Token);
+        await Task.CompletedTask;
     }
 
     public async Task<string> SendCreditAsync(decimal amount, CancellationToken cancellationToken)
     {
         if (_settings.SimulationMode)
             return "SIMULATED";
-        if (_controller is null)
-            throw new InvalidOperationException("El servicio Qibixx no quedó inicializado.");
-        return await _controller.SendPaidCreditAsync(amount, cancellationToken);
+        AutomaticCreditController? controller;
+        lock (_connectionLock) controller = _controller;
+        if (controller is null)
+            throw new InvalidOperationException("Qibixx no está conectado o cashless aún no está habilitado.");
+        return await controller.SendPaidCreditAsync(amount, cancellationToken);
     }
 
-    public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+    private async Task ConnectionLoopAsync(CancellationToken cancellationToken)
+    {
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            QibixxMdbCashlessDevice? device = null;
+            AutomaticCreditController? controller = null;
+            try
+            {
+                device = new QibixxMdbCashlessDevice(_settings.QibixxPortName);
+                device.MessageReceived += line => _logger.LogInformation("QIBIXX > {Message}", line);
+                device.Diagnostic += message => _logger.LogWarning("Qibixx: {Message}", message);
+                await device.ConnectAsync(cancellationToken);
+                await device.InitializeCashlessAsync(new CashlessConfiguration(Address: _settings.QibixxAddress), cancellationToken);
+                controller = new AutomaticCreditController(device);
+                controller.Diagnostic += message => _logger.LogInformation("Qibixx sesión: {Message}", message);
+
+                lock (_connectionLock)
+                {
+                    _device = device;
+                    _controller = controller;
+                }
+                _logger.LogInformation("Qibixx conectado en {Port}; cashless habilitado en {Address}.", _settings.QibixxPortName, _settings.QibixxAddress);
+
+                while (!cancellationToken.IsCancellationRequested)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(2), cancellationToken);
+                    if (!device.IsConnected)
+                        throw new IOException("Se perdió la conexión con el puerto Qibixx.");
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                lock (_connectionLock)
+                {
+                    if (ReferenceEquals(_device, device))
+                    {
+                        _device = null;
+                        _controller = null;
+                    }
+                }
+                _logger.LogWarning(ex, "Qibixx no disponible en {Port}; la API seguirá activa y reintentará en 5 segundos.", _settings.QibixxPortName);
+            }
+            finally
+            {
+                if (controller is not null) await controller.DisposeAsync();
+                if (device is not null) await device.DisposeAsync();
+                lock (_connectionLock)
+                {
+                    if (ReferenceEquals(_device, device))
+                    {
+                        _device = null;
+                        _controller = null;
+                    }
+                }
+            }
+
+            try { await Task.Delay(TimeSpan.FromSeconds(5), cancellationToken); }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { break; }
+        }
+    }
+
+    public async Task StopAsync(CancellationToken cancellationToken)
+    {
+        if (_connectionCts is null || _connectionTask is null) return;
+        await _connectionCts.CancelAsync();
+        try { await _connectionTask.WaitAsync(cancellationToken); }
+        catch (OperationCanceledException) { }
+    }
 
     public async ValueTask DisposeAsync()
     {
-        if (_controller is not null)
-            await _controller.DisposeAsync();
-        if (_device is not null)
-            await _device.DisposeAsync();
+        _connectionCts?.Dispose();
     }
 }
 
 sealed class CreditSender(ApiSettings settings, QibixxCreditGateway gateway)
 {
     private static readonly SemaphoreSlim TransactionLock = new(1, 1);
+    public bool IsQibixxReady => settings.SimulationMode || gateway.IsReady;
 
     public async Task<CreditTransactionResult> SendAsync(string transactionId, string bank, string user, decimal amount, CancellationToken cancellationToken)
     {
