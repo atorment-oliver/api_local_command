@@ -22,6 +22,8 @@ jobs:
         run: dotnet restore ApiLocalCommand.sln
       - name: Build
         run: dotnet build ApiLocalCommand.sln --configuration Release --no-restore
+      - name: Cashless session integration tests
+        run: dotnet run --project tests/ApiLocalCommand.IntegrationTests/ApiLocalCommand.IntegrationTests.csproj --configuration Release
       - name: API integration test (simulated Qibixx)
         shell: pwsh
         run: ./scripts/integration-test.ps1
