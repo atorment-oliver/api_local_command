@@ -16,7 +16,7 @@ public sealed record CashlessConfiguration(
 /// MDB bus timing/protocol is handled by the Qibixx firmware; this class sends its documented
 /// high-level commands over the USB virtual COM port.
 /// </summary>
-public sealed class QibixxMdbCashlessDevice : IAsyncDisposable
+public sealed class QibixxMdbCashlessDevice : IQibixxCashlessDevice, IAsyncDisposable
 {
     private readonly SerialPort _port;
     private readonly SemaphoreSlim _writeLock = new(1, 1);
@@ -46,6 +46,16 @@ public sealed class QibixxMdbCashlessDevice : IAsyncDisposable
     public bool IsCashlessEnabled
     {
         get { lock (_stateLock) return _cashlessEnabled; }
+    }
+
+    public bool IsVendPending
+    {
+        get { lock (_stateLock) return _pendingVendAmount is not null; }
+    }
+
+    public bool IsSessionActive
+    {
+        get { lock (_stateLock) return _sessionActive; }
     }
 
     public QibixxMdbCashlessDevice(string portName)
@@ -274,6 +284,20 @@ public sealed class QibixxMdbCashlessDevice : IAsyncDisposable
         }
     }
 
+    /// <summary>Rechaza una solicitud VEND que aún no haya sido respondida.</summary>
+    public async Task CancelPendingVendAsync(CancellationToken cancellationToken = default)
+    {
+        lock (_stateLock)
+        {
+            if (_pendingVendAmount is null)
+                return;
+            if (_vendDecisionSent)
+                throw new InvalidOperationException("La solicitud VEND ya está siendo respondida y no se puede reemplazar ahora.");
+        }
+
+        await DenyCurrentVendAsync(cancellationToken);
+    }
+
     /// <summary>
     /// Autoriza la selección solo si cabe dentro del saldo pagado que administra la aplicación;
     /// si no alcanza, rechaza la solicitud. La aplicación descuenta el precio al recibir
@@ -424,6 +448,11 @@ public sealed class QibixxMdbCashlessDevice : IAsyncDisposable
                      line.StartsWith("c,STATUS,INACTIVE", StringComparison.OrdinalIgnoreCase))
             {
                 _cashlessEnabled = false;
+                _sessionActive = false;
+            }
+            else if (line.Equals("c,STATUS,IDLE", StringComparison.OrdinalIgnoreCase))
+            {
+                _sessionActive = false;
             }
             else if (line.StartsWith("c,STATUS,IDLE,", StringComparison.OrdinalIgnoreCase))
             {
