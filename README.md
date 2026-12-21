@@ -6,11 +6,11 @@ API .NET 8 para recibir una notificación de pago ya validada y abrir una sesió
 
 1. `POST /api/credits` valida autenticación, monto e identificador idempotente.
 2. Registra la transacción como `PENDIENTE` antes de tocar el dispositivo.
-3. En modo real, la instancia única del servicio mantiene COM abierto, inicializa el Cashless y llama una vez a `StartCreditSessionAsync(monto)`.
-4. El controlador Qibixx responde automáticamente a la selección de producto dentro del saldo pagado. No se llama a `ComandosMDB`, no se manda la trama Wafer y no se repite el envío en un bucle.
+3. En modo real, la instancia única del servicio mantiene COM abierto e inicializa el Cashless.
+4. Cada pago cierra una sesión anterior inactiva y abre otra con el saldo pendiente más el importe nuevo. El saldo no consumido se conserva después de una venta; las solicitudes de producto se autorizan automáticamente dentro del saldo.
 5. La API registra `OK` o `ERROR`. Una clave ya registrada no vuelve a enviar crédito; si quedó `PENDIENTE`, se debe comprobar la vending antes de tomar otra acción.
 
-El `OK` significa que Qibixx confirmó el inicio de la sesión, no que el producto haya sido dispensado. No reintentes una transacción con un identificador nuevo si la máquina ya muestra el crédito.
+El `OK` significa que Qibixx confirmó el inicio de la sesión, no que el producto haya sido dispensado. Qibixx no expone una consulta independiente del saldo: el controlador mantiene el saldo pendiente mientras esta instancia de la API está activa. No reintentes una transacción con un identificador nuevo si la máquina ya muestra el crédito.
 
 ## Configuración
 
@@ -75,6 +75,6 @@ Formato del log: `transactionId|fechaSolicitud|banca|usuario|monto|estado|fechaE
 
 Abre `ApiLocalCommand.sln` en Visual Studio 2022 con SDK .NET 8. Selecciona `Release` y `x64`, restaura paquetes y compila. El proyecto ya no requiere herramientas C++, la solución nativa `ComandosMDB` ni sus DLL.
 
-La prueba automatizada de integración del workflow inicia la API en modo simulado y verifica `/health`, autenticación, validación de monto, envío simulado y deduplicación por `Idempotency-Key`. No sustituye la prueba física supervisada con la vending y el Qibixx.
+El workflow ejecuta pruebas del controlador con un Qibixx simulado para verificar acumulación, cierre de la sesión anterior, conservación del saldo sobrante y cancelación de una solicitud VEND pendiente. También inicia la API en modo simulado y verifica `/health`, autenticación, validación de monto y deduplicación por `Idempotency-Key`. No sustituye la prueba física supervisada con la vending y el Qibixx.
 
 El adaptador debe estar conectado como cashless slave al puerto `Peripheral` del Qibixx y el USB al PC. Usa la revisión de jumpers y el manual del Qibixx correspondiente a tu placa. No conectes simultáneamente otro maestro MDB ni envíes comandos desde dos programas al mismo COM.
